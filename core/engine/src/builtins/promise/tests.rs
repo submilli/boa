@@ -206,3 +206,133 @@ fn then_uses_the_species_realm() {
     let result = super::Promise::inner_then(&source, None, None, ctx).unwrap();
     assert_eq!(result.prototype(), Some(constructor.prototype()));
 }
+
+#[test]
+fn pending_reactions_survive_collection_and_keep_subscription_order() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const log = [];
+            let fulfill, reject;
+            const a = new Promise(resolve => fulfill = resolve);
+            const b = new Promise((_, fail) => reject = fail);
+            const wrong = () => log.push("wrong");
+            a.then(value => {
+                log.push("a" + value);
+                a.then(() => log.push("late"));
+                return value + 1;
+            }, wrong).then(value => log.push("child" + value));
+            a.then(value => log.push("b" + value), wrong);
+            b.then(wrong, reason => log.push("c" + reason));
+            b.then().catch(reason => log.push("forward" + reason));
+        "#}),
+        TestAction::inspect_context(|_| boa_gc::force_collect()),
+        TestAction::run("fulfill(1); reject(3);"),
+        TestAction::assert("log.length === 0"),
+        TestAction::inspect_context(|ctx| {
+            boa_gc::force_collect();
+            ctx.run_jobs().unwrap();
+        }),
+        TestAction::assert("log.join() === 'a1,b1,c3,late,child2,forward3'"),
+    ]);
+}
+
+#[test]
+fn pending_handlers_create_both_callbacks_and_mark_rejections_handled() {
+    use super::{OperationType, Promise};
+    use crate::{
+        Context, Source,
+        context::HostHooks,
+        job::JobCallback,
+        object::{JsFunction, JsObject},
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    #[derive(Default)]
+    struct Hooks {
+        callbacks: Cell<usize>,
+        operations: RefCell<Vec<OperationType>>,
+    }
+
+    impl HostHooks for Hooks {
+        fn make_job_callback(&self, callback: JsFunction, _: &mut Context) -> JobCallback {
+            self.callbacks.set(self.callbacks.get() + 1);
+            JobCallback::new(callback, ())
+        }
+
+        fn promise_rejection_tracker(
+            &self,
+            promise: &JsObject<Promise>,
+            operation: OperationType,
+            _: &mut Context,
+        ) {
+            assert!(promise.borrow().data().state.as_rejected().is_some());
+            self.operations.borrow_mut().push(operation);
+        }
+    }
+
+    let hooks = Rc::new(Hooks::default());
+    let mut ctx = Context::builder()
+        .host_hooks(hooks.clone())
+        .build()
+        .unwrap();
+    ctx.eval(Source::from_bytes(
+        "let fail; new Promise((_, r) => fail = r).then(() => 1, () => 2)",
+    ))
+    .unwrap();
+    assert_eq!(hooks.callbacks.get(), 2);
+    ctx.eval(Source::from_bytes("fail(0)")).unwrap();
+    assert!(hooks.operations.borrow().is_empty());
+    ctx.eval(Source::from_bytes("Promise.reject(1).catch(() => 3)"))
+        .unwrap();
+    assert_eq!(
+        *hooks.operations.borrow(),
+        [OperationType::Reject, OperationType::Handle]
+    );
+    ctx.run_jobs().unwrap();
+}
+
+#[test]
+fn host_enqueue_observes_the_settled_source() {
+    use super::PromiseState;
+    use crate::{
+        Context, JsResult, JsValue,
+        job::{Job, JobExecutor},
+        object::JsPromise,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct Inspect(RefCell<Option<JsPromise>>);
+
+    impl JobExecutor for Inspect {
+        fn enqueue_job(self: Rc<Self>, _: Job, _: &mut Context) {
+            let source = self.0.take().unwrap();
+            assert_ne!(source.state(), PromiseState::Pending);
+        }
+
+        fn run_jobs(self: Rc<Self>, _: &mut Context) -> JsResult<()> {
+            Ok(())
+        }
+    }
+
+    let executor = Rc::new(Inspect::default());
+    let ctx = &mut Context::builder()
+        .job_executor(executor.clone())
+        .build()
+        .unwrap();
+    for fulfill in [true, false] {
+        let (source, functions) = JsPromise::new_pending(ctx);
+        source.then(None, None, ctx).unwrap();
+        executor.0.replace(Some(source));
+        let settle = if fulfill {
+            functions.resolve
+        } else {
+            functions.reject
+        };
+        settle.call(&JsValue::undefined(), &[], ctx).unwrap();
+        assert!(executor.0.borrow().is_none());
+    }
+}

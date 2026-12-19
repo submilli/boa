@@ -83,8 +83,7 @@ impl PromiseState {
 #[derive(Debug, Trace, Finalize, JsData)]
 pub struct Promise {
     state: PromiseState,
-    fulfill_reactions: Vec<ReactionRecord>,
-    reject_reactions: Vec<ReactionRecord>,
+    reactions: Vec<ReactionPair>,
     handled: bool,
 }
 
@@ -187,6 +186,28 @@ unsafe impl Trace for PromiseCapability {
         mark(&this.promise);
         mark(&this.functions);
     });
+}
+
+/// `PerformPromiseThen` appends both reactions together. They share a capability
+/// and only the selected handler needs to survive settlement.
+#[derive(Debug, Trace, Finalize)]
+struct ReactionPair {
+    capability: Option<PromiseCapability>,
+    on_fulfilled: Option<JobCallback>,
+    on_rejected: Option<JobCallback>,
+}
+
+impl ReactionPair {
+    fn select(mut self, reaction_type: ReactionType) -> ReactionRecord {
+        ReactionRecord {
+            promise_capability: self.capability.take(),
+            reaction_type,
+            handler: match reaction_type {
+                ReactionType::Fulfill => self.on_fulfilled.take(),
+                ReactionType::Reject => self.on_rejected.take(),
+            },
+        }
+    }
 }
 
 /// The internal `PromiseReaction` data type.
@@ -463,8 +484,7 @@ impl Promise {
     pub(crate) fn new() -> Self {
         Self {
             state: PromiseState::Pending,
-            fulfill_reactions: Vec::default(),
-            reject_reactions: Vec::default(),
+            reactions: Vec::new(),
             handled: false,
         }
     }
@@ -2218,18 +2238,11 @@ impl Promise {
             //   a. Let onRejectedJobCallback be HostMakeJobCallback(onRejected).
             .map(|f| context.host_hooks().make_job_callback(f, context));
 
-        // 7. Let fulfillReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Fulfill, [[Handler]]: onFulfilledJobCallback }.
-        let fulfill_reaction = ReactionRecord {
-            promise_capability: result_capability.clone(),
-            reaction_type: ReactionType::Fulfill,
-            handler: on_fulfilled_job_callback,
-        };
-
-        // 8. Let rejectReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Reject, [[Handler]]: onRejectedJobCallback }.
-        let reject_reaction = ReactionRecord {
-            promise_capability: result_capability,
-            reaction_type: ReactionType::Reject,
-            handler: on_rejected_job_callback,
+        // 7–8. Create the two reactions with the same result capability.
+        let reactions = ReactionPair {
+            capability: result_capability,
+            on_fulfilled: on_fulfilled_job_callback,
+            on_rejected: on_rejected_job_callback,
         };
 
         let (state, handled) = {
@@ -2243,19 +2256,19 @@ impl Promise {
             PromiseState::Pending => {
                 let mut promise = promise.borrow_mut();
                 let promise = promise.data_mut();
-                //   a. Append fulfillReaction as the last element of the List that is promise.[[PromiseFulfillReactions]].
-                promise.fulfill_reactions.push(fulfill_reaction);
-
-                //   b. Append rejectReaction as the last element of the List that is promise.[[PromiseRejectReactions]].
-                promise.reject_reactions.push(reject_reaction);
+                // 9.a–b. Append to both reaction lists in subscription order.
+                promise.reactions.push(reactions);
             }
 
             // 10. Else if promise.[[PromiseState]] is fulfilled, then
             //   a. Let value be promise.[[PromiseResult]].
             PromiseState::Fulfilled(ref value) => {
                 //   b. Let fulfillJob be NewPromiseReactionJob(fulfillReaction, value).
-                let fulfill_job =
-                    new_promise_reaction_job(fulfill_reaction, value.clone(), context);
+                let fulfill_job = new_promise_reaction_job(
+                    reactions.select(ReactionType::Fulfill),
+                    value.clone(),
+                    context,
+                );
 
                 //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).
                 context
@@ -2277,7 +2290,11 @@ impl Promise {
                 }
 
                 //   d. Let rejectJob be NewPromiseReactionJob(rejectReaction, reason).
-                let reject_job = new_promise_reaction_job(reject_reaction, reason.clone(), context);
+                let reject_job = new_promise_reaction_job(
+                    reactions.select(ReactionType::Reject),
+                    reason.clone(),
+                    context,
+                );
 
                 //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).
                 context
@@ -2345,14 +2362,16 @@ impl Promise {
         ///
         /// [spec]: https://tc39.es/ecma262/#sec-triggerpromisereactions
         fn trigger_promise_reactions(
-            reactions: Vec<ReactionRecord>,
+            reactions: Vec<ReactionPair>,
+            kind: ReactionType,
             argument: &JsValue,
             context: &mut Context,
         ) {
             // 1. For each element reaction of reactions, do
             for reaction in reactions {
                 // a. Let job be NewPromiseReactionJob(reaction, argument).
-                let job = new_promise_reaction_job(reaction, argument.clone(), context);
+                let job =
+                    new_promise_reaction_job(reaction.select(kind), argument.clone(), context);
 
                 // b. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).
                 context.job_executor().enqueue_job(job.into(), context);
@@ -2373,31 +2392,25 @@ impl Promise {
         /// # Panics
         ///
         /// Panics if `Promise` is not pending.
-        fn fulfill_promise(promise: &JsObject<Promise>, value: JsValue, context: &mut Context) {
-            let mut promise = promise.borrow_mut();
-            let promise = promise.data_mut();
+        fn fulfill_promise(promise: &JsObject<Promise>, value: &JsValue, context: &mut Context) {
+            let reactions = {
+                let mut promise = promise.borrow_mut();
+                let promise = promise.data_mut();
 
-            // 1. Assert: The value of promise.[[PromiseState]] is pending.
-            assert!(
-                matches!(promise.state, PromiseState::Pending),
-                "promise was not pending"
-            );
+                // 1. Assert: The value of promise.[[PromiseState]] is pending.
+                assert!(
+                    matches!(promise.state, PromiseState::Pending),
+                    "promise was not pending"
+                );
 
-            // reordering these statements does not affect the semantics
-
-            // 2. Let reactions be promise.[[PromiseFulfillReactions]].
-            // 4. Set promise.[[PromiseFulfillReactions]] to undefined.
-            let reactions = std::mem::take(&mut promise.fulfill_reactions);
-
-            // 5. Set promise.[[PromiseRejectReactions]] to undefined.
-            promise.reject_reactions.clear();
+                // 2–6. Publish the result and detach both lists before host enqueue.
+                let reactions = std::mem::take(&mut promise.reactions);
+                promise.state = PromiseState::Fulfilled(value.clone());
+                reactions
+            };
 
             // 7. Perform TriggerPromiseReactions(reactions, value).
-            trigger_promise_reactions(reactions, &value, context);
-
-            // 3. Set promise.[[PromiseResult]] to value.
-            // 6. Set promise.[[PromiseState]] to fulfilled.
-            promise.state = PromiseState::Fulfilled(value);
+            trigger_promise_reactions(reactions, ReactionType::Fulfill, value, context);
 
             // 8. Return unused.
         }
@@ -2415,8 +2428,8 @@ impl Promise {
         /// # Panics
         ///
         /// Panics if `Promise` is not pending.
-        fn reject_promise(promise: &JsObject<Promise>, reason: JsValue, context: &mut Context) {
-            let handled = {
+        fn reject_promise(promise: &JsObject<Promise>, reason: &JsValue, context: &mut Context) {
+            let (reactions, handled) = {
                 let mut promise = promise.borrow_mut();
                 let promise = promise.data_mut();
 
@@ -2426,23 +2439,9 @@ impl Promise {
                     "Expected promise.[[PromiseState]] to be pending"
                 );
 
-                // reordering these statements does not affect the semantics
-
-                // 2. Let reactions be promise.[[PromiseRejectReactions]].
-                // 5. Set promise.[[PromiseRejectReactions]] to undefined.
-                let reactions = std::mem::take(&mut promise.reject_reactions);
-
-                // 4. Set promise.[[PromiseFulfillReactions]] to undefined.
-                promise.fulfill_reactions.clear();
-
-                // 8. Perform TriggerPromiseReactions(reactions, reason).
-                trigger_promise_reactions(reactions, &reason, context);
-
-                // 3. Set promise.[[PromiseResult]] to reason.
-                // 6. Set promise.[[PromiseState]] to rejected.
-                promise.state = PromiseState::Rejected(reason);
-
-                promise.handled
+                // 2–6. Publish the result and detach both lists before host hooks.
+                promise.state = PromiseState::Rejected(reason.clone());
+                (std::mem::take(&mut promise.reactions), promise.handled)
             };
 
             // 7. If promise.[[PromiseIsHandled]] is false, perform HostPromiseRejectionTracker(promise, "reject").
@@ -2453,6 +2452,9 @@ impl Promise {
                     context,
                 );
             }
+
+            // 8. Perform TriggerPromiseReactions(reactions, reason).
+            trigger_promise_reactions(reactions, ReactionType::Reject, reason, context);
 
             // 9. Return unused.
         }
@@ -2491,7 +2493,7 @@ impl Promise {
                             .into_opaque(context);
 
                         //   b. Perform RejectPromise(promise, selfResolutionError).
-                        reject_promise(&promise, self_resolution_error.into(), context);
+                        reject_promise(&promise, &self_resolution_error.into(), context);
 
                         //   c. Return undefined.
                         return Ok(JsValue::undefined());
@@ -2500,7 +2502,7 @@ impl Promise {
                     let Some(then) = resolution.as_object() else {
                         // 8. If Type(resolution) is not Object, then
                         //   a. Perform FulfillPromise(promise, resolution).
-                        fulfill_promise(&promise, resolution.clone(), context);
+                        fulfill_promise(&promise, resolution, context);
 
                         //   b. Return undefined.
                         return Ok(JsValue::undefined());
@@ -2511,7 +2513,7 @@ impl Promise {
                         // 10. If then is an abrupt completion, then
                         Err(e) => {
                             //   a. Perform RejectPromise(promise, then.[[Value]]).
-                            reject_promise(&promise, e.into_opaque(context)?, context);
+                            reject_promise(&promise, &e.into_opaque(context)?, context);
 
                             //   b. Return undefined.
                             return Ok(JsValue::undefined());
@@ -2525,7 +2527,7 @@ impl Promise {
                         then_action.as_object().and_then(JsFunction::from_object)
                     else {
                         // a. Perform FulfillPromise(promise, resolution).
-                        fulfill_promise(&promise, resolution.clone(), context);
+                        fulfill_promise(&promise, resolution, context);
 
                         //   b. Return undefined.
                         return Ok(JsValue::undefined());
@@ -2579,7 +2581,7 @@ impl Promise {
                     };
 
                     // 7. Perform RejectPromise(promise, reason).
-                    reject_promise(&promise, args.get_or_undefined(0).clone(), context);
+                    reject_promise(&promise, args.get_or_undefined(0), context);
 
                     // 8. Return undefined.
                     Ok(JsValue::undefined())
