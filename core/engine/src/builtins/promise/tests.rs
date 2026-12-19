@@ -137,3 +137,72 @@ fn internal_reactions_ignore_constructor_and_propagate_results() {
     cx.run_jobs().unwrap();
     assert_eq!(propagated.state(), PromiseState::Rejected(7.into()));
 }
+
+#[test]
+fn then_observes_species_before_creating_a_pending_result() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const log = [];
+            const source = Promise.resolve(1);
+            let species = Promise;
+            source.constructor = { get [Symbol.species]() {
+                log.push("species");
+                return species;
+            }};
+            const result = source.then(value => ({
+                then(resolve, reject) { resolve(value + 1); reject(42); }
+            }));
+            result.then(value => log.push(value));
+            species = new Proxy(Promise, {
+                construct(target, args) {
+                    log.push("construct");
+                    return new target(...args);
+                }
+            });
+            source.then(() => log.push("reaction"));
+        "#}),
+        TestAction::assert("Object.getPrototypeOf(result) === Promise.prototype"),
+        TestAction::assert("log.join() === 'species,species,construct'"),
+        TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
+        TestAction::assert("log.join() === 'species,species,construct,reaction,2'"),
+    ]);
+}
+
+#[test]
+fn then_retains_construct_and_executor_limits() {
+    for (depth, slots) in [(1, 100), (2, 100), (100, 4), (3, 5)] {
+        let ctx = &mut crate::Context::default();
+        let (source, _) = crate::object::JsPromise::new_pending(ctx);
+        crate::JsObject::from(source.clone())
+            .create_data_property_or_throw(
+                crate::object::CONSTRUCTOR,
+                crate::JsValue::undefined(),
+                ctx,
+            )
+            .unwrap();
+        ctx.runtime_limits_mut().set_recursion_limit(depth);
+        ctx.runtime_limits_mut().set_stack_size_limit(slots);
+        let result = super::Promise::inner_then(&source, None, None, ctx);
+        let valid = if (depth, slots) == (3, 5) {
+            result.is_ok()
+        } else {
+            result
+                .as_ref()
+                .is_err_and(|e| e.as_native().is_some_and(crate::JsNativeError::is_range))
+        };
+        assert!(valid, "depth {depth}, slots {slots}: {result:?}");
+    }
+}
+
+#[test]
+fn then_uses_the_species_realm() {
+    let ctx = &mut crate::Context::default();
+    let (source, _) = crate::object::JsPromise::new_pending(ctx);
+    let other = ctx.create_realm().unwrap();
+    let constructor = other.intrinsics().constructors().promise();
+    crate::JsObject::from(source.clone())
+        .create_data_property_or_throw(crate::object::CONSTRUCTOR, constructor.constructor(), ctx)
+        .unwrap();
+    let result = super::Promise::inner_then(&source, None, None, ctx).unwrap();
+    assert_eq!(result.prototype(), Some(constructor.prototype()));
+}

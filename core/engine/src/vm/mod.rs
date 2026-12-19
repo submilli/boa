@@ -1038,6 +1038,15 @@ impl Context {
 
     /// Checks if we haven't exceeded the defined runtime limits.
     pub(crate) fn check_runtime_limits(&self) -> JsResult<()> {
+        self.check_runtime_limits_with_extra(0, 0)
+    }
+
+    /// Check the maximum additional depth and stack slots of an elided call sequence.
+    pub(crate) fn check_runtime_limits_with_extra(
+        &self,
+        calls: usize,
+        slots: usize,
+    ) -> JsResult<()> {
         // Must throw if the number of recursive calls exceeds the defined limit.
         //
         // `host_call_depth` accounts for nested host calls that re-enter the VM by invoking
@@ -1046,11 +1055,13 @@ impl Context {
         let recursion_depth = (self.vm.frames.len() - 1)
             .saturating_add(self.vm.host_call_depth)
             .saturating_add(self.vm.native_recursion_depth.get());
-        if self.vm.runtime_limits.recursion_limit() <= recursion_depth {
+        if self.vm.runtime_limits.recursion_limit() <= recursion_depth.saturating_add(calls) {
             return Err(RuntimeLimitError::Recursion.into());
         }
         // Must throw if the stack size exceeds the defined maximum length.
-        if self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len() {
+        if self.vm.runtime_limits.stack_size_limit()
+            <= self.vm.stack.stack.len().saturating_add(slots)
+        {
             return Err(RuntimeLimitError::StackSize.into());
         }
 

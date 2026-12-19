@@ -20,7 +20,7 @@ use crate::{
     js_string,
     native_function::NativeFunction,
     object::{
-        CONSTRUCTOR, FunctionObjectBuilder, JsFunction, JsObject,
+        CONSTRUCTOR, FunctionObjectBuilder, JsFunction, JsObject, JsPromise,
         internal_methods::get_prototype_from_constructor,
     },
     property::Attribute,
@@ -2154,7 +2154,22 @@ impl Promise {
             .species_constructor(StandardConstructors::promise, context)?;
 
         // 4. Let resultCapability be ? NewPromiseCapability(C).
-        let result_capability = PromiseCapability::new(&c, context)?;
+        // new_pending uses this realm's intrinsic prototype. Foreign constructors
+        // can select another prototype and custom ones can expose the executor.
+        // Construct and its nested executor call each use four stack slots,
+        // popped before entering the body.
+        // Near either limit retain the ordinary call path and its errors.
+        let result_capability = if c == context.intrinsics().constructors().promise().constructor()
+            && context.check_runtime_limits_with_extra(2, 4).is_ok()
+        {
+            let (result, functions) = JsPromise::new_pending(context);
+            PromiseCapability {
+                promise: result.into(),
+                functions,
+            }
+        } else {
+            PromiseCapability::new(&c, context)?
+        };
         let result_promise = result_capability.promise.clone();
 
         // 5. Return PerformPromiseThen(promise, onFulfilled, onRejected, resultCapability).
