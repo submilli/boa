@@ -229,7 +229,8 @@ impl Collector {
 
         let mut tracer = Tracer::new();
 
-        let unreachables = Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
+        let unreachables =
+            Self::mark_heap::<true>(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
 
         assert!(tracer.is_empty(), "The queue should be empty");
 
@@ -240,8 +241,9 @@ impl Collector {
             unsafe { Self::finalize(unreachables) };
 
             // Reuse the tracer's already allocated capacity.
-            let _final_unreachables =
-                Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
+            // Resurrection still requires a full mark, but sweep reads the
+            // marks directly. Only the first pass needs a finalization list.
+            Self::mark_heap::<false>(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
         }
 
         // SAFETY: The head of our linked list is always valid per the invariants of our GC.
@@ -298,7 +300,7 @@ impl Collector {
     }
 
     /// Walk the heap and mark any nodes deemed reachable
-    fn mark_heap(
+    fn mark_heap<const LIST_STRONG_DEAD: bool>(
         tracer: &mut Tracer,
         strongs: &[GcErasedPointer],
         weaks: &[EphemeronPointer],
@@ -314,6 +316,11 @@ impl Collector {
         for node in strongs {
             // SAFETY: node must be valid as this phase cannot drop any node.
             let node_ref = unsafe { node.as_ref() };
+            // A previous root or the first mark may have traced this node.
+            // The tracer would discard it immediately on dequeue.
+            if node_ref.is_marked() {
+                continue;
+            }
             if node_ref.is_rooted() {
                 tracer.enqueue(*node);
 
@@ -321,7 +328,7 @@ impl Collector {
                 unsafe {
                     tracer.trace_until_empty();
                 }
-            } else if !node_ref.is_marked() {
+            } else if LIST_STRONG_DEAD {
                 strong_dead.push(*node);
             }
         }
